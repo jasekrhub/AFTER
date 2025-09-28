@@ -1,0 +1,424 @@
+## ======================================================================
+## Soil Chemistry Pipeline — End-to-end, portable single-file script
+## Controls = Cohort "0"; Treatments = "1".."6"
+## ======================================================================
+
+## 0) Packages -----------------------------------------------------------
+need <- c(
+  "readxl","tidyverse","janitor","broom","lme4","lmerTest","emmeans",
+  "vegan","FactoMineR","factoextra","compositions","zCompositions",
+  "htmltools","knitr"
+)
+to_install <- need[!sapply(need, requireNamespace, quietly = TRUE)]
+if (length(to_install)) install.packages(to_install, repos = "https://cloud.r-project.org")
+invisible(lapply(need, library, character.only = TRUE))
+
+## 1) Pick Excel file & read (keep original headers for mapping) --------
+message("Choose your Excel file…")
+excel_path <- file.choose()
+
+# Read once with readxl’s default name repair (adds ...20/21 to duplicates)
+dat_readxl <- readxl::read_excel(excel_path)
+orig_names <- names(dat_readxl)
+
+# Clean to snake_case for analysis
+dat_raw <- dat_readxl %>% janitor::clean_names()
+clean_names <- names(dat_raw)
+
+# Output folders
+dir.create("outputs", showWarnings = FALSE, recursive = TRUE)
+dir.create("figures", showWarnings = FALSE, recursive = TRUE)
+
+## 2) Header de-duplication (keep first of each “family”) ----------------
+#  A "family" = same base variable, different duplicate suffixes ("...20", "_21", etc.)
+#  We'll keep the earliest occurrence and drop subsequent duplicates. Full maps written to outputs/.
+
+# Base names from readxl (before janitor)
+orig_base <- sub("(\\.\\.\\.?\\d+)$", "", orig_names)
+
+# Stems from cleaned names (after janitor) e.g., calcium_exchangeable_21 -> calcium_exchangeable
+clean_stem <- sub("_(\\d+)$", "", clean_names)
+
+# Build a mapping table
+header_map <- tibble::tibble(
+  pos          = seq_along(orig_names),
+  name_readxl  = orig_names,
+  name_clean   = clean_names,
+  base_readxl  = orig_base,
+  stem_clean   = clean_stem
+)
+
+# Which stems are duplicated?
+dup_stems <- header_map %>%
+  dplyr::count(stem_clean, sort = TRUE) %>%
+  dplyr::filter(n > 1)
+
+# Decide what to keep: first appearance by position
+keep_idx <- header_map %>%
+  dplyr::group_by(stem_clean) %>%
+  dplyr::slice_min(order_by = pos, n = 1, with_ties = FALSE) %>%
+  dplyr::ungroup() %>%
+  dplyr::arrange(pos) %>%
+  dplyr::pull(pos)
+
+# Keep/drop tables for auditing
+dedupe_map <- header_map %>%
+  dplyr::mutate(decision = ifelse(pos %in% keep_idx, "keep", "drop"))
+
+dup_by_original_base <- header_map %>%
+  dplyr::group_by(base_readxl) %>%
+  dplyr::filter(dplyr::n() > 1) %>%
+  dplyr::arrange(pos) %>%
+  dplyr::ungroup()
+
+dup_families <- header_map %>%
+  dplyr::group_by(stem_clean) %>%
+  dplyr::arrange(pos, .by_group = TRUE) %>%
+  dplyr::mutate(keep = dplyr::row_number() == 1) %>%
+  dplyr::ungroup()
+
+# Write header maps
+readr::write_csv(header_map,           "outputs/all_headers_map.csv")
+readr::write_csv(dup_by_original_base, "outputs/duplicate_by_original_base.csv")
+readr::write_csv(
+  header_map %>% dplyr::filter(duplicated(name_clean) | name_clean %in% name_clean[duplicated(name_clean)]),
+  "outputs/duplicate_by_cleaned_exact.csv"
+)
+readr::write_csv(dup_families,         "outputs/duplicate_families_by_stem.csv")
+readr::write_csv(dedupe_map,           "outputs/dedupe_mapping.csv")
+
+# Apply de-duplication to the dataset (work from cleaned names)
+dat_raw_dedup <- dat_raw[, keep_idx, drop = FALSE]
+message(sprintf("Header de-duplication: kept %d of %d columns (dropped %d).",
+                ncol(dat_raw_dedup), ncol(dat_raw), ncol(dat_raw) - ncol(dat_raw_dedup)))
+
+## 3) Identify analytes block: all columns AFTER "Sample Depth:" ----------
+if (!("sample_depth" %in% names(dat_raw_dedup))) {
+  stop("Column 'Sample Depth:' (cleaned to 'sample_depth') was not found.")
+}
+start_idx <- which(names(dat_raw_dedup) == "sample_depth")
+analyte_cols <- names(dat_raw_dedup)[(start_idx + 1):ncol(dat_raw_dedup)]
+
+## 4) Coerce analytes to numeric; parse "<x" as x/2 (half-LOD) ----------
+parse_lod_numeric <- function(x) {
+  if (is.numeric(x)) return(x)
+  y <- as.character(x)
+  num <- suppressWarnings(readr::parse_number(y))
+  is_lt <- grepl("^\\s*<", y)
+  num[is_lt] <- num[is_lt] / 2
+  num
+}
+dat_clean <- dat_raw_dedup %>%
+  dplyr::mutate(across(all_of(analyte_cols), parse_lod_numeric))
+
+## 5) Schema (cohort/site/sample_id) -------------------------------------
+if (!("cohort" %in% names(dat_clean))) stop("Missing required column `cohort` (0=control; 1..6=cohorts).")
+if (!("sample_id" %in% names(dat_clean))) {
+  cand <- intersect(names(dat_clean), c("sample","sampleid","id"))
+  if (length(cand)) dat_clean <- dplyr::rename(dat_clean, sample_id = !!rlang::sym(cand[1]))
+}
+if (!("site" %in% names(dat_clean))) dat_clean$site <- NA_character_
+
+dat <- dat_clean %>%
+  dplyr::mutate(
+    cohort      = as.factor(cohort),
+    cohort      = forcats::fct_relevel(cohort, "0"),
+    is_control  = (cohort == "0"),
+    site        = ifelse(is_control, as.character(site), NA_character_),
+    site        = factor(site)
+  )
+
+## 6) Final analyte list: numeric, non-constant ---------------------------
+analytes <- analyte_cols
+is_num   <- sapply(analytes, function(v) is.numeric(dat[[v]]))
+analytes <- analytes[is_num]
+nonconst <- sapply(analytes, function(v) { x <- dat[[v]]; x <- x[!is.na(x)]; length(unique(x)) > 1 })
+analytes <- analytes[nonconst]
+if (!length(analytes)) stop("No usable numeric analytes after cleaning.")
+
+# Diagnostic for dropped analytes
+dropped_diag <- tibble::tibble(
+  analyte    = analyte_cols,
+  is_numeric = sapply(analyte_cols, function(v) is.numeric(dat[[v]])),
+  n_unique   = sapply(analyte_cols, function(v) length(unique(na.omit(dat[[v]]))))
+) %>%
+  dplyr::mutate(reason = dplyr::case_when(
+    !is_numeric   ~ "non-numeric (still text after parsing?)",
+    n_unique <= 1 ~ "constant or all NA",
+    TRUE          ~ NA_character_
+  )) %>%
+  dplyr::filter(!is.na(reason))
+readr::write_csv(dropped_diag, "outputs/analytes_dropped_diagnostic.csv")
+
+## 7) Analyses ------------------------------------------------------------
+
+## 7a) Between-cohort ANOVA (exclude controls)
+d_treat <- dat %>% dplyr::filter(!is_control)
+res_between <- if (nrow(d_treat) > 0 && nlevels(d_treat$cohort) > 1) {
+  purrr::map_dfr(analytes, function(v) {
+    fit <- aov(stats::as.formula(paste0(v, " ~ cohort")), data = d_treat)
+    broom::tidy(fit) %>% dplyr::mutate(analyte = v, test = "ANOVA_between_cohorts")
+  })
+} else tibble::tibble()
+readr::write_csv(res_between, "outputs/anova_between_cohorts.csv")
+
+top_between <- res_between %>% dplyr::filter(term == "cohort") %>% dplyr::arrange(p.value)
+
+## 7b) Cohort vs Control (emmeans, robust + reasons) ----------------------
+dat_cmp <- dat %>% dplyr::mutate(group = cohort)
+
+safe_vs_control <- function(v){
+  sub <- dat_cmp %>%
+    dplyr::select(group, site, value = dplyr::all_of(v)) %>%
+    tidyr::drop_na(value) %>%
+    dplyr::mutate(group = droplevels(group))
+  if (!("0" %in% levels(sub$group))) return(tibble::tibble(analyte=v, reason="no_control_after_NA_drop"))
+  if (nlevels(sub$group) < 2)         return(tibble::tibble(analyte=v, reason="only_one_group_after_NA_drop"))
+  sub$group <- forcats::fct_relevel(sub$group, "0")
+
+  enough_site_rep <- sum(!is.na(sub$site)) > length(unique(na.omit(sub$site)))
+  fit <- tryCatch({
+    if (enough_site_rep) lmer(value ~ group + (1|site), data=sub, REML=TRUE) else lm(value ~ group, data=sub)
+  }, error=function(e) NULL)
+  if (is.null(fit)) return(tibble::tibble(analyte=v, reason="model_fit_failed"))
+
+  em <- tryCatch(emmeans::emmeans(fit, ~ group), error=function(e) NULL)
+  if (is.null(em)) return(tibble::tibble(analyte=v, reason="emmeans_failed"))
+
+  ref_idx <- which(levels(sub$group) == "0")
+  out <- tryCatch({
+    emmeans::contrast(em, "trt.vs.ctrl", ref = ref_idx) %>%
+      summary(infer=TRUE, adjust="BH") %>%
+      broom::tidy() %>%
+      dplyr::mutate(analyte = v, test = "Cohort_vs_Control_emmeans")
+  }, error=function(e) NULL)
+
+  if (is.null(out)) tibble::tibble(analyte=v, reason="contrast_failed") else out
+}
+
+res_vs_control <- purrr::map_dfr(analytes, safe_vs_control)
+readr::write_csv(res_vs_control, "outputs/cohort_vs_control_emmeans_raw.csv")
+
+res_ok   <- if ("p.value" %in% names(res_vs_control)) res_vs_control %>% dplyr::filter(!is.na(p.value)) else tibble::tibble()
+res_skip <- if ("reason"  %in% names(res_vs_control)) res_vs_control %>% dplyr::filter(!is.na(reason))  else tibble::tibble()
+if (nrow(res_ok))   readr::write_csv(res_ok,   "outputs/cohort_vs_control_emmeans_clean.csv")
+if (nrow(res_skip)) readr::write_csv(res_skip, "outputs/cohort_vs_control_skipped.csv")
+
+## 7c) Welch t-tests vs control 0 (fallback for ALL analytes) -------------
+cohort_levels <- setdiff(levels(dat$cohort), "0")
+welch_vs_control <- purrr::map_dfr(analytes, function(v) {
+  df   <- dat %>% dplyr::select(cohort, value = dplyr::all_of(v)) %>% tidyr::drop_na(value)
+  ctrl <- df %>% dplyr::filter(cohort == "0") %>% dplyr::pull(value)
+
+  purrr::map_dfr(cohort_levels, function(k) {
+    trt <- df %>% dplyr::filter(cohort == k) %>% dplyr::pull(value)
+    if (length(ctrl) >= 2 && length(trt) >= 2) {
+      tt <- stats::t.test(trt, ctrl, var.equal = FALSE)
+      tibble::tibble(
+        analyte   = v,
+        contrast  = paste0(k, " vs 0"),
+        n_trt     = length(trt),
+        n_ctrl    = length(ctrl),
+        mean_trt  = mean(trt),
+        mean_ctrl = mean(ctrl),
+        diff_mean = mean_trt - mean_ctrl,
+        statistic = unname(tt$statistic),
+        p_raw     = tt$p.value,
+        method    = "Welch_t"
+      )
+    } else {
+      tibble::tibble(analyte=v, contrast=paste0(k," vs 0"),
+                     n_trt=length(trt), n_ctrl=length(ctrl),
+                     method="Welch_t", reason="insufficient_n")
+    }
+  })
+})
+if ("p_raw" %in% names(welch_vs_control)) {
+  welch_vs_control <- welch_vs_control %>%
+    dplyr::mutate(p_adj = ifelse(!is.na(p_raw), p.adjust(p_raw, method = "BH"), NA_real_))
+}
+readr::write_csv(welch_vs_control, "outputs/welch_vs_control.csv")
+
+## 7d) Dispersion summary -------------------------------------------------
+dispersion_summary <- dat %>%
+  tidyr::pivot_longer(all_of(analytes), names_to="analyte", values_to="value") %>%
+  dplyr::group_by(analyte, cohort) %>%
+  dplyr::summarise(n=sum(!is.na(value)),
+                   sd=sd(value, na.rm=TRUE),
+                   iqr=IQR(value, na.rm=TRUE), .groups="drop")
+readr::write_csv(dispersion_summary, "outputs/dispersion_summary.csv")
+
+## 7e) Multivariate compositional (elements) + PCA ------------------------
+elements <- analytes[grepl("\\b(aluminium|al\\b|iron|fe\\b|manganese|mn\\b|zinc|zn\\b|copper|cu\\b|lead|pb\\b|nickel|ni\\b|chromium|cr\\b|arsenic|as\\b|cadmium|cd\\b|cobalt|co\\b|molybdenum|mo\\b|selenium|se\\b|boron|silicon|si\\b|sulfur|sulphur)\\b",
+                           analytes, ignore.case = TRUE)]
+mv_done <- FALSE
+adon <- bd_anova <- NULL
+pca_png <- "figures/pca_clr.png"
+
+if (length(elements) >= 3) {
+  X <- dat %>% dplyr::select(all_of(elements)) %>% as.matrix()
+  X_imp <- zCompositions::cmultRepl(X, method = "CZM")   # zero replacement
+  X_clr <- compositions::clr(X_imp) %>% as.data.frame()  # CLR transform
+
+  dist_mat <- dist(X_clr, method = "euclidean")
+  adon <- vegan::adonis2(dist_mat ~ dat$cohort, permutations = 999)
+  bd   <- vegan::betadisper(dist_mat, dat$cohort)
+  bd_anova <- anova(bd)
+
+  pca_res <- FactoMineR::PCA(X_clr, scale.unit = TRUE, graph = FALSE)
+  p_pca <- factoextra::fviz_pca_ind(
+    pca_res, geom = "point", habillage = dat$cohort,
+    addEllipses = TRUE, ellipse.level = 0.95
+  ) + ggplot2::ggtitle("PCA on CLR-transformed element block")
+  ggplot2::ggsave(pca_png, p_pca, width = 8, height = 6, dpi = 300)
+  mv_done <- TRUE
+
+  # Save PERMANOVA/dispersion tables
+  capture.output(print(adon), file = "outputs/permanova_summary.txt")
+  capture.output(print(bd_anova), file = "outputs/betadisper_anova.txt")
+}
+
+## 8) Figures -------------------------------------------------------------
+# 8a) Faceted boxplots for top 12 ANOVA analytes (treatments)
+if (nrow(top_between)) {
+  top_analytes <- unique(head(top_between$analyte, 12))
+  if (length(top_analytes)) {
+    gp <- dat %>%
+      dplyr::select(cohort, dplyr::all_of(top_analytes)) %>%
+      tidyr::pivot_longer(dplyr::all_of(top_analytes), names_to = "analyte", values_to = "value") %>%
+      ggplot2::ggplot(aes(cohort, value, fill = cohort)) +
+      ggplot2::geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+      ggplot2::geom_jitter(width = 0.12, alpha = 0.5) +
+      ggplot2::facet_wrap(~ analyte, scales = "free_y") +
+      ggplot2::theme_bw() + ggplot2::theme(legend.position = "none") +
+      ggplot2::labs(x = "Cohort (0 = Control)", y = NULL, title = "Top ANOVA analytes by cohort")
+    ggplot2::ggsave("figures/top_analytes_boxplots.png", gp, width = 14, height = 9, dpi = 300)
+  }
+}
+
+# 8b) One boxplot per analyte (ALL of them)
+dir.create("figures/boxplots", showWarnings = FALSE)
+for (v in analytes) {
+  p <- dat %>%
+    dplyr::select(cohort, value = dplyr::all_of(v)) %>%
+    ggplot2::ggplot(aes(cohort, value, fill = cohort)) +
+    ggplot2::geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+    ggplot2::geom_jitter(width = 0.12, alpha = 0.5) +
+    ggplot2::theme_bw() + ggplot2::theme(legend.position = "none") +
+    ggplot2::labs(title = v, x = "Cohort (0 = Control)", y = NULL)
+  ggplot2::ggsave(file.path("figures/boxplots", paste0(v, ".png")), p, width = 7, height = 5, dpi = 200)
+}
+
+## 9) Simple HTML report (no Pandoc required) ------------------------------
+# Compose a lightweight HTML with key tables & links to outputs
+make_kable_html <- function(df, digits = 4) {
+  if (!is.null(df) && nrow(df)) {
+    knitr::kable(df, format = "html", digits = digits)
+  } else {
+    "<em>No rows.</em>"
+  }
+}
+
+counts_tbl <- as.data.frame(table(dat$cohort, useNA = "ifany"))
+top_between_tbl <- if (nrow(top_between)) head(top_between, 25) else top_between
+
+welch_top_tbl <- if ("p_adj" %in% names(welch_vs_control)) {
+  welch_vs_control %>%
+    dplyr::filter(!is.na(p_adj)) %>%
+    dplyr::arrange(p_adj) %>%
+    dplyr::select(analyte, contrast, diff_mean, n_trt, n_ctrl, p_adj) %>%
+    dplyr::slice_head(n = 25)
+} else tibble::tibble()
+
+html_file <- "outputs/soil_chem_report_fallback.html"
+h <- htmltools::tags$html(
+  htmltools::tags$head(
+    htmltools::tags$title("Soil Chemistry Cohort Analysis"),
+    htmltools::tags$meta(charset = "utf-8"),
+    htmltools::tags$style("body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial; margin:24px}
+                           h1,h2{margin-top:1.6em} table{border-collapse:collapse}
+                           th,td{border:1px solid #ccc; padding:6px 8px} code{background:#f7f7f7}")
+  ),
+  htmltools::tags$body(
+    htmltools::tags$h1("Soil Chemistry Cohort Analysis"),
+    htmltools::tags$p(paste("Generated:", format(Sys.time(), "%Y-%m-%d %H:%M"))),
+
+    htmltools::tags$h2("1) Column De-duplication Summary"),
+    htmltools::tags$p("Kept first member in each duplicated family; see CSVs for details."),
+    htmltools::tags$ul(
+      htmltools::tags$li(htmltools::tags$a(href = "all_headers_map.csv", "outputs/all_headers_map.csv")),
+      htmltools::tags$li(htmltools::tags$a(href = "duplicate_by_original_base.csv", "outputs/duplicate_by_original_base.csv")),
+      htmltools::tags$li(htmltools::tags$a(href = "duplicate_by_cleaned_exact.csv", "outputs/duplicate_by_cleaned_exact.csv")),
+      htmltools::tags$li(htmltools::tags$a(href = "duplicate_families_by_stem.csv", "outputs/duplicate_families_by_stem.csv")),
+      htmltools::tags$li(htmltools::tags$a(href = "dedupe_mapping.csv", "outputs/dedupe_mapping.csv"))
+    ),
+
+    htmltools::tags$h2("2) Sample Counts (0 = Control)"),
+    htmltools::HTML(make_kable_html(counts_tbl)),
+
+    htmltools::tags$h2("3) ANOVA — top 25 treatment-only signals"),
+    htmltools::HTML(make_kable_html(top_between_tbl)),
+
+    htmltools::tags$h2("4) Cohort vs Control (emmeans) — raw & cleaned"),
+    htmltools::tags$ul(
+      htmltools::tags$li(htmltools::tags$a(href = "cohort_vs_control_emmeans_raw.csv",   "outputs/cohort_vs_control_emmeans_raw.csv")),
+      htmltools::tags$li(htmltools::tags$a(href = "cohort_vs_control_emmeans_clean.csv", "outputs/cohort_vs_control_emmeans_clean.csv")),
+      htmltools::tags$li(htmltools::tags$a(href = "cohort_vs_control_skipped.csv",       "outputs/cohort_vs_control_skipped.csv"))
+    ),
+
+    htmltools::tags$h2("5) Welch t-test fallback (BH) — top 25"),
+    htmltools::HTML(make_kable_html(welch_top_tbl)),
+
+    htmltools::tags$h2("6) Dispersion Summary (first rows)"),
+    htmltools::HTML(make_kable_html(head(dispersion_summary, 30))),
+
+    htmltools::tags$h2("7) Figures"),
+    if (file.exists("figures/top_analytes_boxplots.png"))
+      htmltools::tags$div(
+        htmltools::tags$h3("Top ANOVA analytes — boxplots"),
+        htmltools::tags$img(src = "../figures/top_analytes_boxplots.png", style = "max-width:100%;height:auto;")
+      ),
+    if (file.exists(pca_png))
+      htmltools::tags$div(
+        htmltools::tags$h3("PCA (CLR-transformed elements)"),
+        htmltools::tags$img(src = "../figures/pca_clr.png", style = "max-width:100%;height:auto;")
+      ),
+    htmltools::tags$p("All per-analyte boxplots saved under ", htmltools::tags$code("figures/boxplots/"), "."),
+
+    htmltools::tags$h2("8) PERMANOVA / Betadisper (if run)"),
+    if (!is.null(adon)) htmltools::tags$pre(paste(capture.output(print(adon)), collapse = "\n")),
+    if (!is.null(bd_anova)) htmltools::tags$pre(paste(capture.output(print(bd_anova)), collapse = "\n")),
+
+    htmltools::tags$h2("9) Raw Output Files"),
+    htmltools::tags$ul(
+      htmltools::tags$li(htmltools::tags$a(href = "anova_between_cohorts.csv", "outputs/anova_between_cohorts.csv")),
+      htmltools::tags$li(htmltools::tags$a(href = "welch_vs_control.csv",      "outputs/welch_vs_control.csv")),
+      htmltools::tags$li(htmltools::tags$a(href = "dispersion_summary.csv",    "outputs/dispersion_summary.csv")),
+      if (file.exists("outputs/permanova_summary.txt"))
+        htmltools::tags$li(htmltools::tags$a(href = "permanova_summary.txt",   "outputs/permanova_summary.txt")),
+      if (file.exists("outputs/betadisper_anova.txt"))
+        htmltools::tags$li(htmltools::tags$a(href = "betadisper_anova.txt",    "outputs/betadisper_anova.txt"))
+    )
+  )
+)
+htmltools::save_html(h, file = html_file)
+message(sprintf("HTML report written: %s", html_file))
+
+## 10) Final console quick-look ------------------------------------------
+cat("\nCounts by cohort (0 = Control):\n"); print(table(dat$cohort, useNA = "ifany"))
+if (nrow(res_between)) {
+  cat("\nTop between-cohort signals (ANOVA):\n")
+  print(res_between %>% dplyr::filter(term == "cohort") %>% dplyr::arrange(p.value) %>% head(10))
+} else cat("\nNo between-cohort ANOVAs ran.\n")
+
+if (nrow(res_ok)) {
+  cat("\nTop cohort-vs-control signals (emmeans, BH):\n")
+  print(res_ok %>% dplyr::arrange(p.value) %>% head(10))
+} else cat("\nNo valid emmeans contrasts (see skipped log). Using Welch fallback below.\n")
+
+if ("p_adj" %in% names(welch_vs_control)) {
+  cat("\nWelch t-test (BH) — top 10:\n")
+  print(welch_vs_control %>% dplyr::filter(!is.na(p_adj)) %>% dplyr::arrange(p_adj) %>% dplyr::select(analyte, contrast, diff_mean, p_adj) %>% head(10))
+}
+if (mv_done) cat(sprintf("\nPCA image: %s\n", pca_png))
+cat("\nDone.\n")
